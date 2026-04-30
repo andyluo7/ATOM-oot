@@ -31,6 +31,10 @@ from aiter.ops.triton.fusions.fused_routing_from_topk import (
 )
 from aiter.ops.triton.fusions.fused_clamp_act_mul import fused_clamp_act_mul
 from atom.model_ops.utils import has_triton_kernels
+from atom.model_ops.moe_utils import (
+    check_and_swizzle_scales,
+    quantize,
+)
 
 logger = logging.getLogger("atom")
 
@@ -92,30 +96,110 @@ def _amd_smem_safe_tile():
         reset_opt_flags_constraints()
 
 
-def _swizzle_mxfp4(quant_tensor, scale):
-    """weight swizzle for mxfp4 moe, used for OAI mxfp4 kernel"""
-    assert has_triton_kernels()
-    from triton_kernels.numerics import InFlexData
-    from triton_kernels.tensor import FP4, convert_layout, wrap_torch_tensor
-    from triton_kernels.tensor_details.layout import StridedLayout
+def _swizzle_mxfp4(w1, w1_scale, w2, w2_scale, w_dtype, N_1, K_1, N_2, K_2, TP=1):
+    """weight swizzle for mxfp4 moe, used for aiter triton mxfp4 moe kernel"""
+    # is there any need for layouts or do i just swizzle scales and call it a day
+    # weight and scale passed in
+    # scrap all the layouts and whatever and just implement swizzle basically
+    #assert has_triton_kernels()
+    #from triton_kernels.numerics import InFlexData
 
-    value_layout_opts: dict[str, Any] = {}
-    scale_layout_opts: dict[str, Any] = {}
-    value_layout = StridedLayout
-    if get_gfx() == "gfx950":
-        from triton_kernels.tensor_details.layout import CDNA4MXScaleLayout
+    # x: ()
+    # W1: (experts, N, K)
+    # W2: (experts, N, K)
+    # expected W1 for aiter triton matmul: (experts, N, K)
+    # expected W2 for aiter triton matmul: (experts, K, N)
+    w2_triton_layout = w2.transpose(-2, -1)#.contiguous()
+    w2_scale_triton_layout = w2_scale.transpose(-2, -1)
+    # logger.warning("shape")
+    # logger.warning(w1.shape)
+    # logger.warning(w2.shape)
+    # logger.warning(w2_triton_layout.shape)
+    # logger.warning(N_1)
+    # logger.warning(K_1)
+    # logger.warning(N_2)
+    # logger.warning(K_2)
 
-        scale_layout = CDNA4MXScaleLayout
-    else:
-        scale_layout = StridedLayout
+    assert w1.shape[-1] == w2_triton_layout.shape[-2] # check if w1=(N, K), w2_triton_layout=(K,N), and Ks match
 
-    quant_tensor = quant_tensor.transpose(-2, -1)
-    scale = scale.transpose(-2, -1)
-    quant_tensor = convert_layout(
-        wrap_torch_tensor(quant_tensor, dtype=FP4), value_layout, **value_layout_opts
+    w1, w1_scale = quantize(w1, w_dtype)
+    w2_triton_layout, w2_scale_triton_layout = quantize(w2_triton_layout, w_dtype)
+    w1_scale, swizzle_mx_scale1 = check_and_swizzle_scales(w1_scale, K_1 // TP, N_1)
+    w2_scale_triton_layout, swizzle_mx_scale2 = check_and_swizzle_scales(
+        w2_scale_triton_layout, N_2, K_2 // TP // 2
     )
-    scale = convert_layout(wrap_torch_tensor(scale), scale_layout, **scale_layout_opts)
-    return quant_tensor, InFlexData(), scale
+
+
+    # from triton_kernels.tensor import FP4, convert_layout, wrap_torch_tensor
+    # from triton_kernels.tensor_details.layout import StridedLayout
+
+    # value_layout_opts: dict[str, Any] = {}
+    # scale_layout_opts: dict[str, Any] = {}
+    # value_layout = StridedLayout
+    # if get_gfx() == "gfx950":
+    #     from triton_kernels.tensor_details.layout import GFX950MXScaleLayout
+
+    #     scale_layout = GFX950MXScaleLayout
+    # else:
+    #     scale_layout = StridedLayout
+
+    # quant_tensor = quant_tensor.transpose(-2, -1) 
+    # scale = scale.transpose(-2, -1)
+    # quant_tensor = convert_layout(
+    #     wrap_torch_tensor(quant_tensor, dtype=FP4), value_layout, **value_layout_opts
+    # )
+    # scale = convert_layout(wrap_torch_tensor(scale), scale_layout, **scale_layout_opts)
+    return w1, w1_scale, w2_triton_layout, w2_scale_triton_layout # transferring triton layout for now
+
+
+def fused_routing_from_topk_triton(topk_weights, topk_ids, n_expts_tot):
+    """Build matmul_ogs routing data via the AITER fused-routing kernel.
+
+    Thin bridge over ``aiter.ops.triton.fused_routing_from_topk``: invokes
+    the single-CTA counting-sort kernel for small NK and packages the
+    resulting indices into the ``RoutingData`` / ``GatherIndx`` /
+    ``ScatterIndx`` structures consumed by
+    ``triton_kernels.matmul_ogs``. For ``NK = n_tokens * n_expts_act``
+    above the kernel's single-CTA budget (prefill-shaped inputs), falls
+    back to the multi-kernel ``routing_from_topk`` reference defined
+    below — that path does the per-row sort + global stable argsort in
+    plain torch and is correctness-stable at any NK.
+
+    Equivalence vs reference: the fused kernel skips the per-row sort,
+    so ``topk_indx`` / ``gate_indx`` differ at intra-expert ordering.
+    ``hist`` and the per-(token, expert, weight) bucket assignments
+    match exactly; ``matmul_ogs`` is commutative over per-expert slices
+    so the MoE output is unchanged (up to FP non-associativity).
+    """
+    if not has_triton_kernels():
+        return routing_from_topk(topk_weights, topk_ids, n_expts_tot)
+
+    n_tokens, n_expts_act = topk_weights.shape
+    n_gates_pad = n_tokens * n_expts_act
+
+    if n_gates_pad > 4096:
+        # Single-CTA design exceeded; fall back rather than degrading
+        # silently. Typically only hit during prefill.
+        return routing_from_topk(topk_weights, topk_ids, n_expts_tot)
+
+    hist, topk_indx, gate_indx, gate_scal = _aiter_fused_routing_from_topk(
+        topk_weights, topk_ids, n_expts_tot
+    )
+
+    # Package as the matmul_ogs routing data structures.
+    from triton_kernels.routing import (
+        RoutingData,
+        GatherIndx,
+        ScatterIndx,
+        compute_expt_data,
+    )
+
+    gather_indx = GatherIndx(src_indx=topk_indx, dst_indx=gate_indx)
+    scatter_indx = ScatterIndx(src_indx=gate_indx, dst_indx=topk_indx)
+    expt_data = compute_expt_data(hist, n_expts_tot, n_gates_pad)
+
+    routing_data = RoutingData(gate_scal, hist, n_expts_tot, n_expts_act, expt_data)
+    return routing_data, gather_indx, scatter_indx
 
 
 def fused_routing_from_topk_triton(topk_weights, topk_ids, n_expts_tot):
@@ -183,11 +267,16 @@ def routing_from_topk(topk_weights, topk_ids, n_expts_tot):
     Returns:
         (RoutingData, GatherIndx, ScatterIndx) compatible with triton_kernel_fused_experts
     """
-    from triton_kernels.routing import (
+    # from triton_kernels.routing import (
+    #     RoutingData,
+    #     GatherIndx,
+    #     ScatterIndx,
+    #     compute_expt_data,
+    # )
+    from aiter.ops.triton.moe.moe_routing.routing import (
+        routing,
         RoutingData,
-        GatherIndx,
-        ScatterIndx,
-        compute_expt_data,
+        compute_expt_data_torch,
     )
 
     n_tokens, n_expts_act = topk_weights.shape
@@ -210,12 +299,15 @@ def routing_from_topk(topk_weights, topk_ids, n_expts_tot):
     hist = torch.histc(expt_indx.float(), bins=n_expts_tot, max=n_expts_tot - 1).int()
 
     # Build routing data structures using triton-accelerated compute_expt_data
-    gather_indx = GatherIndx(src_indx=topk_indx, dst_indx=gate_indx)
-    scatter_indx = ScatterIndx(src_indx=gate_indx, dst_indx=topk_indx)
-    expt_data = compute_expt_data(hist, n_expts_tot, n_gates_pad)
+    # gather_indx = GatherIndx(src_indx=topk_indx, dst_indx=gate_indx)
+    # scatter_indx = ScatterIndx(src_indx=gate_indx, dst_indx=topk_indx)
+    m = n_tokens * n_expts_act
+    tokens_per_expt = max(1, m // n_expts_tot)
+    block_m = max(16, min(triton.next_power_of_2(tokens_per_expt), 128))
+    expt_data = compute_expt_data_torch(hist, n_expts_tot, n_gates_pad, block_m)
 
     routing_data = RoutingData(gate_scal, hist, n_expts_tot, n_expts_act, expt_data)
-    return routing_data, gather_indx, scatter_indx
+    return routing_data, topk_indx, gate_indx#gather_indx, scatter_indx
 
 
 def _resize_cache(x: torch.Tensor, v: tuple[int, ...]) -> torch.Tensor:
@@ -237,8 +329,8 @@ def triton_kernel_moe_forward(
     topk: int,
     renormalize: bool,
     activation: str = "silu",
-    w13_precision_config: PrecisionConfig | None = None,
-    w2_precision_config: PrecisionConfig | None = None,
+    w13_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
     w1_bias: torch.Tensor | None = None,
     w2_bias: torch.Tensor | None = None,
     apply_router_weight_on_input: bool = False,
@@ -261,8 +353,8 @@ def triton_kernel_moe_forward(
         scatter_idx,
         topk=topk,
         activation=activation,
-        w13_precision_config=w13_precision_config,
-        w2_precision_config=w2_precision_config,
+        w13_scale=w13_scale,
+        w2_scale=w2_scale,
         w1_bias=w1_bias,
         w2_bias=w2_bias,
         apply_router_weight_on_input=apply_router_weight_on_input,
@@ -278,12 +370,12 @@ def triton_kernel_fused_experts(
     w1,  # Tensor or triton_kernels.Tensor
     w2,  # Tensor or triton_kernels.Tensor
     routing_data,  # RoutingData
-    gather_indx,  # GatherIndx
-    scatter_indx,  # ScatterIndx
+    gather_indx,  # GatherIndx -> tensor
+    scatter_indx,  # ScatterIndx -> tensor
     topk: int,
     activation: str = "silu",
-    w13_precision_config: PrecisionConfig | None = None,
-    w2_precision_config: PrecisionConfig | None = None,
+    w13_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
     w1_bias: torch.Tensor | None = None,
     w2_bias: torch.Tensor | None = None,
     swiglu_alpha: float = 1.702,
@@ -302,6 +394,11 @@ def triton_kernel_fused_experts(
     # Shape check, only check non-mxfp4
     assert hidden_states.ndim == 2
     assert hidden_states.shape[-1] == w1.shape[-2]
+    # logger.warning("shape")
+    # logger.warning(hidden_states.shape)
+    # logger.warning(hidden_states.shape[-2:])
+    # logger.warning(w1.shape)
+    # logger.warning(w2.shape)
     assert w2.shape[-1] == w1.shape[1]
 
     batch_dim = 1
@@ -345,21 +442,34 @@ def triton_kernel_fused_experts(
     with _amd_smem_safe_tile():
         if activation == ActivationType.Swiglu:
             # SwiGLU (GPT OSS): fused activation with interleaved [gate, up] layout
-            act = FusedActivation(
-                FnSpecs("swiglu", triton_kernels.swiglu.swiglu_fn, ("alpha", "limit")),
-                (swiglu_alpha, swiglu_limit),
-                2,
-            )
-            matmul_ogs(
-                hidden_states,
-                w1,
+            x, x_scale = mxfp4_quant(hidden_states)
+
+            raw_intermediate = moe_gemm_a4w4(
+                x,
+                w1, # w1
+                x_scale, # x scale
+                w13_scale, # w1 scale
+                None, # x static scale
+                None, # quant static scale
                 w1_bias,
                 routing_data,
                 gather_indx=gather_indx,
-                precision_config=w13_precision_config,
-                gammas=gammas if apply_router_weight_on_input else None,
-                fused_activation=act,
-                y=intermediate_cache,
+                swizzle_mx_scale="CDNA4_SCALE", # ?
+                out_dtype=raw_intermediate.dtype,
+                apply_swiglu=True,
+            )
+            x, x_scale = mxfp4_quant(raw_intermediate)
+            output_tensor = moe_gemm_a4w4(
+                x, # intermediate_cache.view(M * topk, half_N)
+                w2, # w2
+                x_scale, # x scales
+                w2_scale, # w2 scale
+                None, # x static scale
+                None, # quant static scale
+                w2_bias, # bias
+                routing_data, # routing data
+                scatter_indx=scatter_indx,
+                swizzle_mx_scale="CDNA4_SCALE", # ?
             )
         else:
             # SiLU (DeepSeek): concatenated [gate | up] layout, manual activation
@@ -383,16 +493,16 @@ def triton_kernel_fused_experts(
             )
             intermediate_cache = intermediate_cache.view(batch_dim, M * topk, half_N)
 
-        matmul_ogs(
-            intermediate_cache.view(M * topk, half_N),
-            w2,
-            w2_bias,
-            routing_data,
-            scatter_indx=scatter_indx,
-            precision_config=w2_precision_config,
-            gammas=None if apply_router_weight_on_input else gammas,
-            y=output_tensor,
-        )
+            matmul_ogs(
+                intermediate_cache.view(M * topk, half_N),
+                w2,
+                w2_bias,
+                routing_data,
+                scatter_indx=scatter_indx,
+                precision_config=w2_precision_config,
+                gammas=None if apply_router_weight_on_input else gammas,
+                y=output_tensor,
+            )
 
-    output_tensor = output_tensor.view(M, K)
+    output_tensor = output_tensor.view(M, K) 
     return output_tensor
