@@ -225,10 +225,7 @@ impl PDRouter {
             let port = worker.bootstrap_port().unwrap_or(8998);
             let bootstrap_addr = format!("http://{}:{}", host, port);
 
-            info!(
-                "Querying vLLM prefill bootstrap: {}/query",
-                bootstrap_addr
-            );
+            info!("Querying vLLM prefill bootstrap: {}/query", bootstrap_addr);
 
             let resp = client
                 .get(format!("{}/query", bootstrap_addr))
