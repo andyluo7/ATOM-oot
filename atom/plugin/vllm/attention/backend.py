@@ -2,7 +2,7 @@ from typing import Type
 
 import logging
 import torch
-from aiter import dtypes, get_mla_metadata_info_v1, get_mla_metadata_v1
+from aiter import get_mla_metadata_info_v1, get_mla_metadata_v1
 from aiter.dist.parallel_state import get_tp_group
 from atom.model_ops.attention_mla import _MLA_MIN_HEADS
 from atom.utils import CpuGpuBuffer
@@ -19,6 +19,7 @@ from atom.plugin.vllm.attention.metadata import (
     AiterMlaPrefillMetadataForVllm,
     AiterMhaMetadataForVllm,
     AiterMhaPhaseMetadata,
+    get_aiter_kv_cache_dtype,
 )
 from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonMetadataBuilder,
@@ -35,7 +36,7 @@ logger = logging.getLogger("atom")
 class AiterMhaMetadataBuilderForVllm(AttentionMetadataBuilder):
     """vLLM-only MHA metadata builder."""
 
-    _cudagraph_support = AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+    _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     reorder_batch_threshold = 1
 
     def __init__(
@@ -117,6 +118,27 @@ class AiterMhaMetadataBuilderForVllm(AttentionMetadataBuilder):
         i64_kwargs = {"dtype": torch.int64, "device": device}
         self.positions = CpuGpuBuffer(max_num_batched_tokens, **i64_kwargs)
 
+        speculative_config = getattr(config, "speculative_config", None)
+        if (
+            getattr(self, "reorder_batch_threshold", None) is not None
+            and speculative_config is not None
+            and getattr(speculative_config, "num_speculative_tokens", None) is not None
+        ):
+            parallel_drafting = getattr(speculative_config, "parallel_drafting", False)
+            max_num_queries_for_spec = 1 + (2 if parallel_drafting else 1) * (
+                speculative_config.num_speculative_tokens
+            )
+            self.reorder_batch_threshold = max(
+                self.reorder_batch_threshold,
+                max_num_queries_for_spec,
+            )
+            logger.info(
+                "Spec decode: bumped reorder_batch_threshold to %d "
+                "(num_spec_tokens=%d)",
+                self.reorder_batch_threshold,
+                speculative_config.num_speculative_tokens,
+            )
+
     def build(
         self,
         common_prefix_len: int = 0,
@@ -128,9 +150,10 @@ class AiterMhaMetadataBuilderForVllm(AttentionMetadataBuilder):
 
         from vllm.v1.attention.backends.utils import split_decodes_prefills_and_extends
 
-        # here assume the decode num token is 1 per request
+        decode_threshold = getattr(self, "reorder_batch_threshold", 1) or 1
         split_ret = split_decodes_prefills_and_extends(
-            common_attn_metadata=common_attn_metadata, decode_threshold=1
+            common_attn_metadata=common_attn_metadata,
+            decode_threshold=decode_threshold,
         )
 
         (
@@ -155,6 +178,8 @@ class AiterMhaMetadataBuilderForVllm(AttentionMetadataBuilder):
         query_lens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
 
         num_computed_tokens_cpu = common_attn_metadata._num_computed_tokens_cpu
+        if num_computed_tokens_cpu is None:
+            num_computed_tokens_cpu = seq_lens - query_lens_cpu
 
         prefill_max_query_len = decode_max_query_len = (
             common_attn_metadata.max_query_len
@@ -455,7 +480,7 @@ class AiterMlaMetadataBuilderForVllm(MLACommonMetadataBuilder):
             1,
             self.padded_num_attention_heads,
             torch.bfloat16,
-            dtypes.d_dtypes[config.cache_config.cache_dtype],
+            get_aiter_kv_cache_dtype(config),
             is_sparse=False,
             fast_mode=True,
         )
@@ -1056,7 +1081,16 @@ class AiterSparseMlaBackendForVllm(AiterMlaBackendForVllm):
     """vLLM-facing sparse MLA backend surface for ATOM attention layers."""
 
     @staticmethod
-    def get_builder_cls() -> Type["AiterMLASparseMetadataBuilder"]:
+    def get_supported_kernel_block_sizes():
+        return [1, 64]
+
+    @classmethod
+    def get_preferred_block_size(cls, default_block_size: int) -> int:
+        # Prefer block_size == 64 so the indexer's preshuffled path is taken.
+        return 64
+
+    @staticmethod
+    def get_builder_cls() -> Type:
         from atom.plugin.vllm.attention_backend.mla_sparse import (
             AiterMLASparseMetadataBuilder,
         )
@@ -1082,7 +1116,16 @@ class AiterSparseMlaIndexerBackendForVllm(AiterMlaBackendForVllm):
     """vLLM-facing sparse MLA indexer backend surface."""
 
     @staticmethod
-    def get_builder_cls() -> Type["AiterMLASparseIndexerMetadataBuilder"]:
+    def get_supported_kernel_block_sizes():
+        return [1, 64]
+
+    @classmethod
+    def get_preferred_block_size(cls, default_block_size: int) -> int:
+        # Prefer block_size == 64 so the indexer's preshuffled path is taken.
+        return 64
+
+    @staticmethod
+    def get_builder_cls() -> Type:
         from atom.plugin.vllm.attention_backend.mla_sparse import (
             AiterMLASparseIndexerMetadataBuilder,
         )
