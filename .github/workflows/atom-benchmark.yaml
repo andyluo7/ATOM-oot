@@ -484,7 +484,7 @@ jobs:
   pd-ip-verify:
     name: PD IP download test
     needs: [pd-ip-upload]
-    runs-on: linux-atom-mi300x-4
+    runs-on: linux-atom-mi355-1
     timeout-minutes: 5
     steps:
       - name: Download IP artifact
