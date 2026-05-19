@@ -459,7 +459,7 @@ jobs:
     if: >-
       github.event_name == 'schedule'
       || inputs.pd-benchmark != false
-    runs-on: atom-mi355-8gpu.predownload
+    runs-on: linux-atom-mi300x-1
     timeout-minutes: 5
     outputs:
       ip: ${{ steps.report.outputs.ip }}
@@ -484,7 +484,7 @@ jobs:
   pd-ip-verify:
     name: PD IP download test
     needs: [pd-ip-upload]
-    runs-on: atom-mi355-8gpu.predownload
+    runs-on: linux-atom-mi300x-4
     timeout-minutes: 5
     steps:
       - name: Download IP artifact
