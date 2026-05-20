@@ -1,4 +1,4 @@
-name: ATOM MMStar Accuracy Validation
+name: ATOM Test
 
 on:
   pull_request:
@@ -202,6 +202,7 @@ jobs:
           docker exec "$CONTAINER_NAME" bash -lc '
             set -euo pipefail
             cd /workspace
+            git config --global --add safe.directory /workspace
             python3 -m pip uninstall -y atom || true
             python3 -m pip install -e . --no-deps
             python3 -m pip show atom
