@@ -4,17 +4,21 @@
   "endpoint": "/generate",
   "route": {
     "worker_kind": "regular",
-    "connection_mode": "grpc"
+    "connection_mode": "grpc",
+    "backend": "sglang"
   },
   "request": {
-    "text": "hello grpc atomesh",
+    "model": "test-model",
+    "text": "Hello world",
     "stream": false
   },
   "expected_response": {
     "status": 200,
-    "body": {
-      "text": "Hello from the future gRPC virtual worker."
-    }
+    "body": [
+      {
+        "text": "Hello world"
+      }
+    ]
   },
   "simulation": {
     "ttft_ms": 0,
