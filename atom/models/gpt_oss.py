@@ -234,7 +234,11 @@ class MLPBlock(torch.nn.Module):
             self.moe_hidden_pad = 0
 
     def process_weights_after_loading(self):
-        _interleave_swiglu_weights(self.experts)
+        # The weights are already in the expected layout.
+        # This interleving/concatenation was only originally done when triton was not used.
+        # Otherwise this does not seem to do what is expected in the triton code itself.
+        if not envs.ATOM_USE_TRITON_GEMM:
+            _interleave_swiglu_weights(self.experts)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         num_tokens = x.shape[0]
