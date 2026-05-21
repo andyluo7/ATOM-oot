@@ -503,6 +503,8 @@ class ModelRunner:
         self.use_mla = self.is_deepseek_mla()
         self.use_gdn = self.is_qwen_next()
         self.use_v4 = self.is_deepseek_v4()
+        rope_parameters = getattr(self.hf_text_config, "rope_parameters", None) or {}
+        self.use_mrope = "mrope_section" in rope_parameters
         self.is_deepseek_v32 = (
             hasattr(hf_config, "index_topk") if self.use_mla else False
         )
@@ -1102,6 +1104,10 @@ class ModelRunner:
                 dtype=hidden_type,
             ),
         }
+        if self.use_mrope:
+            self.forward_vars["mrope_positions"] = CpuGpuBuffer(
+                3, self.max_num_batched_tokens, **i64_kwargs
+            )
         if hasattr(self, "drafter"):
             self.forward_vars["mtp_k"] = self.drafter.mtp_k
             self.forward_vars["num_accepted_tokens"] = CpuGpuBuffer(
@@ -1117,6 +1123,11 @@ class ModelRunner:
         else:
             assert self.world_size % hf_config.num_key_value_heads == 0
             return 1
+
+    def _mrope_positions_view(self, num_tokens: int) -> torch.Tensor:
+        return self.forward_vars["mrope_positions"].gpu.as_strided(
+            (3, num_tokens), (num_tokens, 1)
+        )
 
     def _get_total_num_layers(self):
         """Return total layer count including draft (MTP) layers.
@@ -2042,10 +2053,15 @@ class ModelRunner:
                 self.forward_vars["positions"].np[:num_tokens] = (
                     np.arange(num_tokens, dtype=np.int64) % max_q_len
                 )
-
                 attn_metadata, context = (
                     self.attn_metadata_builder.build_for_cudagraph_capture(bs=bs)
                 )
+                if self.use_mrope:
+                    mrope_positions = self._mrope_positions_view(num_tokens)
+                    mrope_positions.copy_(
+                        positions[:num_tokens].unsqueeze(0).expand(3, -1)
+                    )
+                    context.positions = mrope_positions
                 num_pad, num_tokens_across_dp = self.get_dp_padding(num_tokens)
                 num_tokens += num_pad
                 # Create ubatch slices for TBO capture (need >= 2 requests)
@@ -2067,8 +2083,14 @@ class ModelRunner:
                 )
 
                 # Warmup
+                model_positions = (
+                    self._mrope_positions_view(num_tokens)
+                    if self.use_mrope
+                    else positions[:num_tokens]
+                )
                 model_output = self.model(
-                    input_ids[:num_tokens], positions[:num_tokens]
+                    input_ids[:num_tokens],
+                    model_positions,
                 )
                 if self.use_aux_hidden_state_outputs:
                     outputs[:num_tokens] = model_output[0]
@@ -2096,9 +2118,15 @@ class ModelRunner:
                     else:
                         # Standard single-stream capture
                         graph = torch.cuda.CUDAGraph()
+                        model_positions = (
+                            self._mrope_positions_view(num_tokens)
+                            if self.use_mrope
+                            else positions[:num_tokens]
+                        )
                         with torch.cuda.graph(graph, self.graph_pool, stream=gc.stream):
                             model_output = self.model(
-                                input_ids[:num_tokens], positions[:num_tokens]
+                                input_ids[:num_tokens],
+                                model_positions,
                             )
                             if self.use_aux_hidden_state_outputs:
                                 outputs[:num_tokens] = model_output[0]

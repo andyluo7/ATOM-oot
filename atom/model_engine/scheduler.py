@@ -271,6 +271,17 @@ class ScheduledBatch:
         self.is_first_decode_without_local_prefill = [
             seq.is_first_decode for seq in seqs.values()
         ]
+        self.mrope_positions_by_req = {
+            seq.id: seq.mrope_positions
+            for seq in seqs.values()
+            if getattr(seq, "mrope_positions", None) is not None
+        }
+        self.mrope_position_deltas = {
+            seq.id: getattr(seq, "mrope_position_delta", 0)
+            for seq in seqs.values()
+            if getattr(seq, "mrope_positions", None) is not None
+        }
+        self.has_mrope = bool(self.mrope_positions_by_req)
 
         offs = self.context_lens - self.num_rejected - self.num_scheduled_tokens
         self.scheduled_tokens = np.empty(total_tokens_num, dtype=np.int32)

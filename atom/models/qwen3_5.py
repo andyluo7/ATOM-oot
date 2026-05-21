@@ -1,5 +1,6 @@
 from collections.abc import Iterable
 
+import numpy as np
 import torch
 from torch import nn
 
@@ -53,6 +54,65 @@ if is_vllm():
 def get_qwen3_5_text_config(atom_config: Config):
     hf_config = atom_config.hf_config
     return hf_config.text_config if hasattr(hf_config, "text_config") else hf_config
+
+
+def build_qwen3_5_mrope_input_positions(
+    input_tokens: list[int],
+    image_grid_thw,
+    video_grid_thw,
+    image_token_id: int,
+    video_token_id: int,
+    vision_start_token_id: int,
+    vision_end_token_id: int,
+    spatial_merge_size: int,
+) -> tuple[np.ndarray, int]:
+    """Build request-level Qwen3.5-VL MRoPE positions for prompt tokens."""
+    from aiter.rotary_embedding import MRotaryEmbedding
+
+    positions, delta = MRotaryEmbedding.get_input_positions(
+        input_tokens,
+        image_grid_thw,
+        video_grid_thw if video_grid_thw is not None else [],
+        image_token_id,
+        video_token_id,
+        vision_start_token_id,
+        vision_end_token_id,
+        spatial_merge_size,
+    )
+    return np.asarray(positions, dtype=np.int64), int(delta)
+
+
+def get_mrope_input_positions(
+    atom_config: Config,
+    input_tokens: list[int],
+    multimodal_data: dict,
+) -> tuple[np.ndarray | None, int]:
+    """Return Qwen3.5 request-level MRoPE positions when applicable."""
+
+    multimodal_config = atom_config.multimodal_config
+    if multimodal_config is None:
+        return None, 0
+
+    model_type = getattr(multimodal_config, "model_type", None)
+    if model_type not in {"qwen3_5", "qwen3_5_moe"}:
+        return None, 0
+
+    vision_config = getattr(multimodal_config, "vision_config", None)
+    if vision_config is None or "image_grid_thw" not in multimodal_data:
+        return None, 0
+
+    return build_qwen3_5_mrope_input_positions(
+        input_tokens,
+        multimodal_data.get("image_grid_thw"),
+        multimodal_data.get("video_grid_thw"),
+        image_token_id=getattr(multimodal_config, "image_token_id", 248056),
+        video_token_id=getattr(multimodal_config, "video_token_id", 248057),
+        vision_start_token_id=getattr(
+            multimodal_config, "vision_start_token_id", 248053
+        ),
+        vision_end_token_id=getattr(multimodal_config, "vision_end_token_id", 248054),
+        spatial_merge_size=getattr(vision_config, "spatial_merge_size", 2),
+    )
 
 
 # Qwen3.5 MoE models have some checkpoints where expert weights are fused together in BF16 format, so we need special handling to load those weights into our per-expert parameters.
@@ -372,7 +432,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         "input_ids": 0,
         # positions is of shape (3, seq_len) if mrope is enabled for qwen2-vl,
         # otherwise (seq_len, ).
-        "positions": -1,
+        "positions": [0, -1],
         "intermediate_tensors": 0,
         "inputs_embeds": 0,
     }
