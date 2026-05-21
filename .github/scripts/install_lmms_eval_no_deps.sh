@@ -2,7 +2,8 @@
 set -euo pipefail
 
 LMMS_EVAL_REF="${LMMS_EVAL_REF:-4510f3e9c04be1952b71caea331822e6ddf73d2f}"
-LMMS_EVAL_PACKAGE="${LMMS_EVAL_PACKAGE:-git+https://github.com/EvolvingLMMs-Lab/lmms-eval.git@${LMMS_EVAL_REF}}"
+LMMS_EVAL_REPO="${LMMS_EVAL_REPO:-https://github.com/EvolvingLMMs-Lab/lmms-eval.git}"
+LMMS_EVAL_SRC_DIR="${LMMS_EVAL_SRC_DIR:-/opt/lmms-eval}"
 
 snapshot_protected_versions() {
   python3 - <<'PY'
@@ -24,9 +25,18 @@ trap 'rm -f "${before}" "${after}"' EXIT
 echo "=== Protected package versions before lmms-eval install ==="
 snapshot_protected_versions | tee "${before}"
 
-echo "=== Installing lmms-eval with --no-deps ==="
-echo "LMMS_EVAL_PACKAGE=${LMMS_EVAL_PACKAGE}"
-python3 -m pip install --no-deps --force-reinstall "${LMMS_EVAL_PACKAGE}"
+echo "=== Installing lmms-eval from source with --no-deps ==="
+echo "LMMS_EVAL_REPO=${LMMS_EVAL_REPO}"
+echo "LMMS_EVAL_REF=${LMMS_EVAL_REF}"
+echo "LMMS_EVAL_SRC_DIR=${LMMS_EVAL_SRC_DIR}"
+if [[ -d "${LMMS_EVAL_SRC_DIR}/.git" ]]; then
+  git -C "${LMMS_EVAL_SRC_DIR}" fetch --all --tags
+else
+  rm -rf "${LMMS_EVAL_SRC_DIR}"
+  git clone "${LMMS_EVAL_REPO}" "${LMMS_EVAL_SRC_DIR}"
+fi
+git -C "${LMMS_EVAL_SRC_DIR}" checkout "${LMMS_EVAL_REF}"
+python3 -m pip install --no-deps --force-reinstall -e "${LMMS_EVAL_SRC_DIR}"
 
 # Install only lmms-eval runtime dependencies that are safe to add without
 # letting pip resolve/upgrade the ROCm torch stack. Keep torch, torchvision,
@@ -85,5 +95,16 @@ if ! diff -u "${before}" "${after}"; then
   echo "ERROR: lmms-eval installation changed protected package versions." >&2
   exit 1
 fi
+
+python3 - <<'PY'
+from pathlib import Path
+import lmms_eval
+
+root = Path(lmms_eval.__file__).resolve().parent
+template = root / "tasks" / "prismm_bench" / "_default_template_yaml"
+if not template.exists():
+    raise SystemExit(f"ERROR: missing lmms-eval task template: {template}")
+print(f"Verified lmms-eval source install: {root}")
+PY
 
 echo "lmms-eval install verified: protected package versions are unchanged."
