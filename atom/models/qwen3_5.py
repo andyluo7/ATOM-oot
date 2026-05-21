@@ -82,7 +82,7 @@ def build_qwen3_5_mrope_input_positions(
     return np.asarray(positions, dtype=np.int64), int(delta)
 
 
-def get_mrope_input_positions(
+def _get_qwen3_5_mrope_input_positions(
     atom_config: Config,
     input_tokens: list[int],
     multimodal_data: dict,
@@ -713,6 +713,16 @@ class _Qwen3_5MultimodalBase(nn.Module):
     }
 
     language_model_cls = Qwen3_5ForCausalLM
+
+    @staticmethod
+    def get_mrope_input_positions(
+        atom_config: Config,
+        input_tokens: list[int],
+        multimodal_data: dict,
+    ) -> tuple[np.ndarray | None, int]:
+        return _get_qwen3_5_mrope_input_positions(
+            atom_config, input_tokens, multimodal_data
+        )
 
     def __init__(self, atom_config: Config, prefix: str = ""):
         super().__init__()

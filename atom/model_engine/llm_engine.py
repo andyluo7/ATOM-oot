@@ -9,8 +9,8 @@ from typing import List, Optional, Union
 
 from atom.config import Config
 from atom.model_engine.engine_core_mgr import CoreManager
+from atom.model_engine.multimodal import get_mrope_input_positions
 from atom.model_engine.sequence import Sequence
-from atom.models.qwen3_5 import get_mrope_input_positions
 from atom.sampling_params import SamplingParams
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
