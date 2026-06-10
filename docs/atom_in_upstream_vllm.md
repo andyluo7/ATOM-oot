@@ -140,19 +140,76 @@ INFO atom: Use atom attention backend
 `scripts/oot_pip/smoke_serve.sh` automates this: it waits for `/health`, greps the log
 for the activation markers, and issues a `/v1/completions` request.
 
+## Matching versions for performance parity
+
+Functional ≠ performant. For complex models (e.g. DeepSeek-V4-Pro with CSA
+indexer + hash-routed FP8/FP4 MoE), ATOM is **tightly coupled to a specific
+aiter commit** — using `AITER_COMMIT=main` (HEAD) can crash the engine on the
+first forward pass, and using an ATOM commit that predates a model's plugin
+support silently falls back to vLLM's native path (which may hit unrelated
+kernel limits, e.g. a Triton LDS overflow on gfx950).
+
+To reproduce the official **vllm-atom** performance, pin **both** ATOM and aiter
+to the commits the official OOT image ships, and build the wheel from that ATOM
+commit:
+
+```bash
+# 1. Read the exact commits from the official OOT image (the perf reference):
+docker run --rm --entrypoint bash rocm/atom-dev:vllm-latest -lc '
+  echo "ATOM:  $(git -C /app/ATOM rev-parse HEAD)";
+  echo "aiter: $(git -C /app/aiter-test rev-parse HEAD)"'
+
+# 2. Build the wheel from that ATOM commit:
+./scripts/oot_pip/build_atom_wheel.sh --ref <ATOM_COMMIT> --out ./dist
+
+# 3. Install with aiter pinned to the matching commit:
+AITER_COMMIT=<AITER_COMMIT> \
+  ./scripts/oot_pip/install_atom_into_vllm.sh dist/atom-*.whl
+```
+
+Because this installs the **identical** ATOM + aiter the official image bundles,
+the compute kernels are byte-identical — only the packaging differs (pip into
+the stock upstream image vs the bespoke `rocm/atom-dev:vllm-*` image).
+
+### Verified: DeepSeek-V4-Pro at parity
+
+Measured on 8× MI350X (gfx950) with the upstream `vllm/vllm-openai-rocm:v0.22.0`
+image + ATOM `b423f1de` wheel + aiter `ede31656` (the official-image pins) +
+`--kv-cache-dtype fp8`, random 1024/1024 TP8 — vs the ATOM-vLLM dashboard
+reference (MI355X):
+
+| Concurrency | pip-into-upstream-vLLM (output tok/s) | ATOM-vLLM reference | parity |
+|---|---|---|---|
+| 4   | 200.7  | 203.7  | 98.5% |
+| 32  | 1154.8 | 1183.2 | 97.6% |
+| 128 | 3035.8 | 2797.8 | 108.5% |
+| 256 | 4505.3 | 4261.6 | 105.7% |
+
+pip-into-upstream-vLLM **matches or exceeds** the official vllm-atom reference at
+every concurrency. (V4-Pro requires `--kv-cache-dtype fp8`; the `vllm bench
+serve` client on vLLM 0.22.0 needs `--random-range-ratio 0` for fixed 1024/1024,
+plus `--tokenizer <snapshot> --tokenizer-mode deepseek_v4 --trust-remote-code`.)
+
 ## Supported models (plugin mode)
 
-ATOM overrides these architectures in vLLM's `ModelRegistry`:
+ATOM overrides ~18 architectures in vLLM's `ModelRegistry` (see
+`atom/plugin/vllm/register.py::_VLLM_MODEL_REGISTRY_OVERRIDES`), including:
 
 | HF architecture | Example |
 |---|---|
-| `Qwen3ForCausalLM` | Qwen3 dense |
-| `Qwen3MoeForCausalLM` | Qwen3-MoE |
+| `Qwen3ForCausalLM` / `Qwen3MoeForCausalLM` / `Qwen3NextForCausalLM` | Qwen3 dense / MoE / Next |
 | `GptOssForCausalLM` | GPT-OSS |
-| `DeepseekV3ForCausalLM` | DeepSeek-V3 / R1 / Kimi-K2-style (MLA+MoE) |
-| `Glm4MoeForCausalLM` | GLM-4-MoE |
+| `DeepseekV3ForCausalLM` / `DeepseekV32ForCausalLM` | DeepSeek-V3 / R1 / Kimi-K2-style (MLA+MoE) |
+| `DeepseekV4ForCausalLM` | DeepSeek-V4-Pro (CSA + hash-routed FP8/FP4 MoE) |
+| `Glm4MoeForCausalLM` / `GlmMoeDsaForCausalLM` | GLM-4-MoE / GLM-5 |
+| `Qwen3_5*ForConditionalGeneration`, `KimiK25ForConditionalGeneration`, `MiniMaxM2ForCausalLM` | multimodal / others |
 
-Other architectures fall through to vLLM's native path.
+Other architectures fall through to vLLM's native path. Note model-arch support
+is **ATOM-commit-dependent** — e.g. `DeepseekV4ForCausalLM` plugin support
+(`atom/plugin/vllm/models/deepseek_v4.py`) lands only in recent ATOM; older
+commits route V4 to vLLM's native path. This is why building the wheel from the
+right ATOM commit matters (see
+[Matching versions for performance parity](#matching-versions-for-performance-parity)).
 
 ---
 
@@ -172,13 +229,17 @@ guard**. Practical consequences:
 2. **`transformers==5.2.0` hard pin** may conflict with the upstream vLLM
    image's transformers; we force ATOM's. If vLLM features break, that's the
    first thing to check.
-3. **AITER symbol/ABI coupling (the main practical gap).** ATOM tracks ROCm/aiter
-   `main` and imports symbols (e.g. `topk_gating`) that the prebuilt `amd-aiter`
-   wheels in upstream vLLM images don't carry — so the installer source-builds
-   aiter, the heaviest and slowest step. The source build must also match the
-   container's torch + ROCm and the AITER-expected Triton. This is the strongest
-   argument for ATOM publishing a versioned `amd-aiter` wheel that stays in sync
-   with what ATOM imports.
+3. **AITER version coupling (the main practical gap).** ATOM is tightly coupled
+   to a specific aiter commit — not just for symbols (e.g. `topk_gating`, absent
+   from the prebuilt `amd-aiter` wheels) but for **correctness and performance**.
+   Confirmed on DeepSeek-V4-Pro: `AITER_COMMIT=main` (HEAD) crashed the engine on
+   the first forward pass, while the official-image commit (`ede31656`, paired
+   with ATOM `b423f1de`) served at full parity. Always pin `AITER_COMMIT` to the
+   commit the target ATOM release was built against (read it from the OOT image —
+   see [Matching versions for performance parity](#matching-versions-for-performance-parity)).
+   The source build also must match the container's torch + ROCm and the
+   AITER-expected Triton. This is the strongest argument for ATOM publishing a
+   versioned `amd-aiter` wheel pinned alongside each ATOM release.
 4. **Not on public PyPI** under the name `atom` — consume the wheel from a file
    or private index.
 
