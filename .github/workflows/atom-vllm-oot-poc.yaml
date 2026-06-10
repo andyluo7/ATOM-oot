@@ -1,0 +1,111 @@
+name: ATOM vLLM OOT PoC (wheel + install + smoke)
+
+# Proof-of-concept CI for installing ATOM as an OOT plugin into the *upstream*
+# vLLM ROCm container (rather than shipping a bespoke vllm-atom image).
+#
+# Two jobs:
+#   build-wheel  - runs anywhere (pure-Python wheel); uploads the artifact.
+#   smoke-rocm   - runs on a self-hosted AMD GPU runner: pulls the upstream vLLM
+#                  ROCm image, pip-installs the wheel + amd-aiter, and smoke-tests
+#                  `vllm serve` to confirm ATOM activates and serves.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      atom_ref:
+        description: "ATOM git ref to build"
+        default: "main"
+      vllm_image:
+        description: "Upstream vLLM ROCm image to test against"
+        default: "rocm/vllm:latest"
+      model:
+        description: "Smoke-test model (supported arch)"
+        default: "Qwen/Qwen3-0.6B"
+
+env:
+  ATOM_REF: ${{ github.event.inputs.atom_ref || 'main' }}
+  VLLM_IMAGE: ${{ github.event.inputs.vllm_image || 'rocm/vllm:latest' }}
+  SMOKE_MODEL: ${{ github.event.inputs.model || 'Qwen/Qwen3-0.6B' }}
+
+jobs:
+  build-wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout ATOM
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build ATOM wheel (pure-Python, mesh off) from this checkout
+        run: |
+          chmod +x scripts/oot_pip/build_atom_wheel.sh
+          ./scripts/oot_pip/build_atom_wheel.sh \
+            --src "${GITHUB_WORKSPACE}" \
+            --out "${GITHUB_WORKSPACE}/dist"
+
+      - name: Show wheel + entry points
+        run: |
+          ls -lh dist/*.whl
+          python - <<'PY'
+          import glob, zipfile
+          whl = sorted(glob.glob("dist/atom-*.whl"))[-1]
+          z = zipfile.ZipFile(whl)
+          ep = next(n for n in z.namelist() if n.endswith("entry_points.txt"))
+          print(z.read(ep).decode())
+          PY
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: atom-wheel
+          path: dist/*.whl
+          if-no-files-found: error
+
+  smoke-rocm:
+    needs: build-wheel
+    # Requires a self-hosted runner with AMD GPUs + Docker (MI300X/MI350X/MI355X).
+    runs-on: [self-hosted, amd-gpu]
+    steps:
+      - name: Checkout ATOM
+        uses: actions/checkout@v4
+
+      - name: Download wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: atom-wheel
+          path: dist
+
+      - name: Pull upstream vLLM ROCm image
+        run: docker pull "${VLLM_IMAGE}"
+
+      - name: Install ATOM into upstream vLLM + smoke serve
+        run: |
+          chmod +x scripts/oot_pip/*.sh
+          docker run --rm \
+            --device=/dev/kfd --device=/dev/dri \
+            --group-add video --cap-add SYS_PTRACE \
+            --security-opt seccomp=unconfined \
+            --shm-size 16g --ipc host --network host \
+            -e HF_TOKEN="${{ secrets.HF_TOKEN }}" \
+            -e MODEL="${SMOKE_MODEL}" \
+            -v "${GITHUB_WORKSPACE}:/poc" \
+            "${VLLM_IMAGE}" \
+            bash -lc '
+              set -euo pipefail
+              cd /poc
+              ./scripts/oot_pip/install_atom_into_vllm.sh dist/atom-*.whl
+              ./scripts/oot_pip/smoke_serve.sh
+            '
+
+      - name: Upload smoke logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-logs
+          path: atom_smoke_*/
+          if-no-files-found: ignore
